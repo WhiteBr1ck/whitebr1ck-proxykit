@@ -81,9 +81,18 @@
       return { obj: obj, changed: changed };
     }
 
-    // 3) 我的页面（去推广横幅，保留会员购/订单/常用服务）
+    // 3) 我的页面（去推广横幅，保留会员购/订单/常用服务，并同步防弹窗 VIP 状态）
     if (/\/x\/v2\/account\/mine/.test(url)) {
       if (obj.data) {
+        obj.data.vip_type = 2;
+        if (!obj.data.vip || typeof obj.data.vip !== 'object') obj.data.vip = {};
+        obj.data.vip.type = 2;
+        obj.data.vip.status = 1;
+        obj.data.vip.vip_pay_type = 1;
+        if (!obj.data.vip.due_date || obj.data.vip.due_date < 4070880000000) {
+          obj.data.vip.due_date = 4070880000000;
+        }
+        changed = true;
         for (const k of ['vip_section', 'vip_section_v2', 'live_tip', 'answer']) {
           if (obj.data[k]) { delete obj.data[k]; changed = true; }
         }

@@ -340,6 +340,9 @@
     if (typeof $request !== 'undefined' && $request && $request.bodyBytes && typeof $response === 'undefined') {
       const patched = patchPlayViewUniteRequestBytes($request.bodyBytes);
       if (patched) {
+        if (typeof console !== 'undefined' && console.log) {
+          console.log('[bili-trial-qx] injected isNeedTrial=1 (' + $request.bodyBytes.byteLength + ' -> ' + patched.length + ' bytes)');
+        }
         $done({ bodyBytes: patched.buffer });
         return;
       }
