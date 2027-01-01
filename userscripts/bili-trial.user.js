@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bili试用
 // @namespace    https://github.com/WhiteBr1ck/whitebr1ck-proxykit
-// @version      2.2.1
+// @version      2.3.0
 // @description  B站网页端试用画质助手
 // @license      MIT
 // @updateURL    https://raw.githubusercontent.com/WhiteBr1ck/whitebr1ck-proxykit/main/userscripts/bili-trial.user.js
@@ -771,12 +771,20 @@
         }
         const seen = new Set();
         const formats = [];
+        // 每档实际下发了哪些视频轨的 codecs 字符串（网页播放器用 support_formats[].codecs 判断
+        // 这一档的 HEVC/HDR 是否可播；留空会让 HDR/HEVC 档被 getSupportedVideoIdList 过滤掉）。
+        const codecsByQn = {};
+        for (const v of videos) {
+          if (!v.codecs) continue;
+          if (!codecsByQn[v.id]) codecsByQn[v.id] = [];
+          if (codecsByQn[v.id].indexOf(v.codecs) === -1) codecsByQn[v.id].push(v.codecs);
+        }
         for (const s of streams) {
           const si = s.streamInfo;
           if (seen.has(si.quality)) continue; seen.add(si.quality);
           formats.push({
             quality: si.quality, format: si.format, new_description: si.newDescription || si.description,
-            display_desc: si.displayDesc || '', superscript: si.superscript, codecs: [],
+            display_desc: si.displayDesc || '', superscript: si.superscript, codecs: codecsByQn[si.quality] || [],
             limit_watch_reason: 0, can_watch_qn_reason: 0
           });
         }
@@ -816,6 +824,32 @@
         };
       }
     
+      /**
+       * 服务端在「AVC 偏好」下对 HDR 视频的处理：streamList 里会列出 qn>=125 的档位（125 HDR / 126 杜比视界），
+       * 但不带 dashVideo 轨（只有 streamInfo）。此时需要改用 preferCodecType=2 (HEVC) 重新请求。
+       * @returns {boolean}
+       */
+      function hasTierWithoutTrack(parsed) {
+        try {
+          const streams = (parsed && parsed.vod && parsed.vod.streamList) || [];
+          return streams.some(function (s) {
+            return s && s.streamInfo && s.streamInfo.quality >= 125 && (!s.dashVideo || !s.dashVideo.baseUrl);
+          });
+        } catch (e) { return false; }
+      }
+    
+      /** 返回 streamList 里带实际 dash 视频轨的最高清晰度（无则 0）。 */
+      function maxDashQuality(parsed) {
+        try {
+          const streams = (parsed && parsed.vod && parsed.vod.streamList) || [];
+          let m = 0;
+          for (const s of streams) {
+            if (s && s.dashVideo && s.dashVideo.baseUrl && s.streamInfo && s.streamInfo.quality > m) m = s.streamInfo.quality;
+          }
+          return m;
+        } catch (e) { return 0; }
+      }
+    
       function audioCodecs(codecid, id) {
         // 30216/30232/30280 等常见 AAC 音频
         if (codecid === 8) return 'ec-3';
@@ -838,7 +872,8 @@
         parsePlayViewUniteReply: parsePlayViewUniteReply, parseGrpcResponse: parseGrpcResponse,
         toWebPlayInfo: toWebPlayInfo, base64: base64,
         parseFmp4SegmentBase: parseFmp4SegmentBase, httpsify: httpsify,
-        isBiliVideoUrl: isBiliVideoUrl, orderStreamUrls: orderStreamUrls
+        isBiliVideoUrl: isBiliVideoUrl, orderStreamUrls: orderStreamUrls,
+        hasTierWithoutTrack: hasTierWithoutTrack, maxDashQuality: maxDashQuality
       };
     });
   })(_mods);
@@ -1079,13 +1114,15 @@
     });
   }
 
-  /* ======================= App gRPC 取流 ======================= */
+  /* ======================= App gRPC 取流（支持 AVC → HEVC/AV1 自动探测 HDR/8K） ======================= */
   async function fetchGrpcTrial(msg) {
     if (!accessKey) return { ok: false, error: '未填 Key' };
-    try {
+
+    const callGrpc = async function (preferCodec) {
       const reqMsg = grpc.buildPlayViewUniteRequest({
         aid: msg.aid, cid: msg.cid, bvid: msg.bvid,
-        qn: msg.qn || GRPC_MAX_QN, fnval: 4048, fnver: 0, fourk: true, isNeedTrial: true
+        qn: msg.qn || GRPC_MAX_QN, fnval: 4048, fnver: 0, fourk: true, isNeedTrial: true,
+        preferCodec: preferCodec || undefined
       });
       const frame = grpc.grpcFrame(reqMsg);
       const headers = Object.assign({ 'User-Agent': APP_UA }, grpc.buildHeaders({ buvid: msg.buvid || '', accessKey: accessKey }));
@@ -1117,8 +1154,36 @@
       if (!buf) {
         return { ok: false, error: String(lastErr && lastErr.message || lastErr), grpcStatus: grpcStatus };
       }
+      return { ok: true, parsed: grpc.parseGrpcResponse(buf), grpcStatus: grpcStatus || '' };
+    };
 
-      const parsed = grpc.parseGrpcResponse(buf);
+    try {
+      // 1) 先以默认编码偏好（AVC）请求；若服务端列出 >=125（HDR/杜比/8K）但未给视频轨，
+      //    依次用 preferCodec=2 (HEVC) 与 preferCodec=3 (AV1) 补拉，解锁 HDR 真彩 / 杜比视界 / 8K。
+      const first = await callGrpc(0);
+      if (!first.ok) return { ok: false, error: first.error, grpcStatus: first.grpcStatus };
+      let parsed = first.parsed;
+      let grpcStatus = first.grpcStatus;
+
+      if (typeof grpc.hasTierWithoutTrack === 'function' && grpc.hasTierWithoutTrack(parsed)) {
+        const hevc = await callGrpc(2);
+        if (hevc.ok && hevc.parsed && grpc.maxDashQuality(hevc.parsed) > grpc.maxDashQuality(parsed)) {
+          parsed = hevc.parsed;
+          grpcStatus = hevc.grpcStatus;
+        }
+        // 若仍有 8K(127) 档位缺轨，再尝试 AV1(3)
+        const streamsNow = (parsed && parsed.vod && parsed.vod.streamList) || [];
+        const stillMissing8k = streamsNow.some(function (s) {
+          return s && s.streamInfo && s.streamInfo.quality >= 127 && (!s.dashVideo || !s.dashVideo.baseUrl);
+        });
+        if (stillMissing8k) {
+          const av1 = await callGrpc(3);
+          if (av1.ok && av1.parsed && grpc.maxDashQuality(av1.parsed) > grpc.maxDashQuality(parsed)) {
+            parsed = av1.parsed;
+            grpcStatus = av1.grpcStatus;
+          }
+        }
+      }
       const ranges = { video: {}, audio: {} };
       const SEG_PROBE_BYTES = 65536;
 
@@ -1982,6 +2047,15 @@
 
   function mergeGrpcTrial(grpcData, parsed) {
     try {
+      // 解锁浏览器 HDR 显示门槛：让 B 站网页播放器在非 HDR 显示器上报环境下也允许展示/切换 HDR 真彩(125)
+      try {
+        if (grpcData && grpcData.dash && Array.isArray(grpcData.dash.video) &&
+            grpcData.dash.video.some(function (v) { return v && v.id >= 125; })) {
+          if (win.localStorage && win.localStorage.getItem('bilibili_player_force_hdr') !== '1') {
+            win.localStorage.setItem('bilibili_player_force_hdr', '1');
+          }
+        }
+      } catch (e) { /* ignore */ }
       win.__bt60GrpcTrial = { web: grpcData, parsed: parsed, at: Date.now() };
       const target = win.__playinfo__;
       if (!target || !target.data) return;
@@ -1997,12 +2071,24 @@
       if (Array.isArray(grpcData.support_formats) && Array.isArray(d.support_formats)) {
         const avail = new Set(((grpcData.dash && grpcData.dash.video) || []).map(function (v) { return v.id; }));
         for (const f of grpcData.support_formats) {
+          if (!avail.has(f.quality)) continue;
           const existing = d.support_formats.find(function (x) { return x.quality === f.quality; });
-          if (existing && avail.has(f.quality)) {
+          if (existing) {
             existing.limit_watch_reason = 0;
             existing.can_watch_qn_reason = 0;
             existing.superscript = '';
+            if (Array.isArray(f.codecs) && f.codecs.length) {
+              existing.codecs = Array.from(new Set((existing.codecs || []).concat(f.codecs)));
+            }
+          } else {
+            d.support_formats.push(Object.assign({}, f, { limit_watch_reason: 0, can_watch_qn_reason: 0, superscript: '' }));
           }
+        }
+        if (Array.isArray(d.accept_quality)) {
+          for (const q of avail) {
+            if (d.accept_quality.indexOf(q) === -1) d.accept_quality.push(q);
+          }
+          d.accept_quality.sort(function (a, b) { return b - a; });
         }
       }
       if (d.view_info && typeof d.view_info === 'object') {

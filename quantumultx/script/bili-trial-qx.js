@@ -336,20 +336,21 @@
   }
 
   try {
-    if (typeof $response !== 'undefined' && $response && $response.bodyBytes) {
-      const patched = patchPlayViewUniteResponseBytes($response.bodyBytes);
+    // 仅在请求期返回纯 bodyBytes，不动 HTTP/2 headers，避免破坏圈 X gRPC trailers
+    if (typeof $request !== 'undefined' && $request && $request.bodyBytes && typeof $response === 'undefined') {
+      const patched = patchPlayViewUniteRequestBytes($request.bodyBytes);
       if (patched) {
-        $done({ bodyBytes: patched.buffer, headers: patchResponseHeaders($response.headers) });
+        $done({ bodyBytes: patched.buffer });
         return;
       }
       $done({});
       return;
     }
 
-    if (typeof $request !== 'undefined' && $request && $request.bodyBytes) {
-      const patched = patchPlayViewUniteRequestBytes($request.bodyBytes);
+    if (typeof $response !== 'undefined' && $response && $response.bodyBytes) {
+      const patched = patchPlayViewUniteResponseBytes($response.bodyBytes);
       if (patched) {
-        $done({ bodyBytes: patched.buffer, headers: patchRequestHeaders($request.headers) });
+        $done({ bodyBytes: patched.buffer });
         return;
       }
       $done({});
