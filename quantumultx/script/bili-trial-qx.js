@@ -412,6 +412,9 @@
       if (f.fn === 1 && f.wire === 2 && !patchedVod) {
         const res = patchVideoVod(f.value);
         reqQn = res.qn;
+        // 仅当用户主动请求高画质（qn > 80，如 1080P+/1080P60/4K/HDR/杜比/8K）时才改包；
+        // 普通 1080P 及以下（qn <= 80）直接返回 null 原样放行，减少对同连接评论/弹幕的干扰
+        if (reqQn <= 80) return null;
         reqFnval = res.fnval;
         reqCodec = res.codec;
         nextTop.push(encodeFieldBytes(1, res.bytes));
@@ -675,7 +678,7 @@
       if (patched) {
         const meta = patched._meta || {};
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] v8 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' codec=' + (meta.codec || 0) + ' fnval=' + (meta.fnval || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
+          console.log('[bili-trial-qx] v9 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' codec=' + (meta.codec || 0) + ' fnval=' + (meta.fnval || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
         }
         const out = {
           headers: patchRequestHeaders($request.headers),
@@ -685,9 +688,7 @@
         $done(out);
         return;
       }
-      if (typeof console !== 'undefined' && console.log) {
-        console.log('[bili-trial-qx] passthrough flag=' + inFlag + ' bytes=' + inBuf.length);
-      }
+      // qn <= 80 普通画质静默原样放行
       $done({});
       return;
     }
