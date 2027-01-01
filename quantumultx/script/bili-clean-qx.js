@@ -50,12 +50,13 @@
       return { obj: obj, changed: changed };
     }
 
-    // 2) 首页 Tab 与底栏（保留：首页、动态、会员购、我的）
+    // 2) 首页 Tab 与底栏（顶栏与底栏均显式放行「会员购」，避免误杀买谷子入口与带 ad 字母的正常字段）
     if (/\/x\/resource\/show\/tab/.test(url)) {
       if (obj.data) {
         if (Array.isArray(obj.data.top)) {
           const nextTop = obj.data.top.filter(function (it) {
             if (!it) return false;
+            if (isMallEntry(it)) return true;
             const id = String(it.tab_id || it.name || '').toLowerCase();
             return /消息|message/.test(id);
           });
@@ -69,8 +70,8 @@
             if (!it) return false;
             if (isMallEntry(it)) return true; // 明确保留「会员购」
             const bag = [it.name, it.tab_id, it.uri].map(function (v) { return String(v || ''); }).join(' ').toLowerCase();
-            // 保留首页、动态、发布、我的；剔除游戏/活动推广等杂项
-            if (/游戏|game|活动|promo|ad/.test(bag)) return false;
+            // 仅剔除明确的游戏/活动/广告推广项，英文词加边界避免误伤 upload/add/ipad/head 等
+            if (/游戏|\bgame\b|活动|\bpromo\b|\bad\b/.test(bag)) return false;
             return true;
           });
           if (nextBottom.length !== obj.data.bottom.length) {
