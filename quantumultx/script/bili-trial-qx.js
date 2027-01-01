@@ -351,16 +351,31 @@
   function patchVideoVod(vodBytes) {
     const fields = parseRawFields(vodBytes);
     const out = [];
+    let sawFnval = false;
     let sawFourk = false;
+    let sawPreferCodec = false;
     let sawTrial = false;
     let qn = 0;
+    let finalFnval = 4048;
+    let finalCodec = 2;
 
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
       if (f.fn === 3 && f.wire === 0) qn = Number(f.value);
-      if (f.fn === 8 && f.wire === 0) {
+      if (f.fn === 5 && f.wire === 0) {
+        sawFnval = true;
+        // 补齐 DASH(16)|HDR(64)|4K(128)|杜比音频(256)|杜比视界(512)|8K(1024)|AV1(2048) = 4048
+        finalFnval = Number(f.value) | 4048;
+        out.push(encodeFieldVarint(5, finalFnval));
+      } else if (f.fn === 8 && f.wire === 0) {
         sawFourk = true;
         out.push(encodeFieldVarint(8, 1));
+      } else if (f.fn === 9 && f.wire === 0) {
+        sawPreferCodec = true;
+        // HDR(125)/杜比视界(126) 必须 preferCodec=2 (HEVC) 服务端才下发轨；若已是 AV1(3) 则保留
+        const curCodec = Number(f.value);
+        finalCodec = curCodec === 3 ? 3 : 2;
+        out.push(encodeFieldVarint(9, finalCodec));
       } else if (f.fn === 11 && f.wire === 0) {
         sawTrial = true;
         out.push(encodeFieldVarint(11, 1));
@@ -368,9 +383,11 @@
         out.push(f.raw);
       }
     }
+    if (!sawFnval) out.push(encodeFieldVarint(5, finalFnval));
     if (!sawFourk) out.push(encodeFieldVarint(8, 1));
+    if (!sawPreferCodec) out.push(encodeFieldVarint(9, finalCodec));
     if (!sawTrial) out.push(encodeFieldVarint(11, 1));
-    return { bytes: concatBytes(out), qn: qn };
+    return { bytes: concatBytes(out), qn: qn, fnval: finalFnval, codec: finalCodec };
   }
 
   function patchPlayViewUniteRequestBytes(bodyBytes) {
@@ -388,13 +405,15 @@
 
     const topFields = parseRawFields(msgBytes);
     let patchedVod = false;
-    let reqQn = 0;
+    let reqQn = 0, reqFnval = 0, reqCodec = 0;
     const nextTop = [];
     for (let i = 0; i < topFields.length; i++) {
       const f = topFields[i];
       if (f.fn === 1 && f.wire === 2 && !patchedVod) {
         const res = patchVideoVod(f.value);
         reqQn = res.qn;
+        reqFnval = res.fnval;
+        reqCodec = res.codec;
         nextTop.push(encodeFieldBytes(1, res.bytes));
         patchedVod = true;
       } else {
@@ -407,7 +426,7 @@
     // 统一按未压缩 flag=0 发给服务端（gRPC 标准允许，且无须重压缩）
     nextFrames[0] = { flag: 0, data: concatBytes(nextTop) };
     const packed = packGrpcFrames(nextFrames);
-    packed._meta = { origFlag: origFlag, qn: reqQn, rawLen: msgBytes.length };
+    packed._meta = { origFlag: origFlag, qn: reqQn, fnval: reqFnval, codec: reqCodec, rawLen: msgBytes.length };
     return packed;
   }
 
@@ -656,7 +675,7 @@
       if (patched) {
         const meta = patched._meta || {};
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] v6 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
+          console.log('[bili-trial-qx] v7 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' codec=' + (meta.codec || 0) + ' fnval=' + (meta.fnval || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
         }
         const out = {
           headers: patchRequestHeaders($request.headers),
