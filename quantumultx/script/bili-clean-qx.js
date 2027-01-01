@@ -1,6 +1,5 @@
 /*
- * Quantumult X · B 站 App 净化脚本（保留「会员购」买谷子入口）
- * 替代原 bilibili.conf 中已 404 的 Bilibili_json.js / Bilibili_startup_direct.js
+ * Quantumult X · B 站 App 净化脚本（保留「会员购」买谷子入口 + 配合 gRPC 试用解锁画质 UI）
  */
 (function () {
   'use strict';
@@ -50,7 +49,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 2) 首页 Tab 与底栏（顶栏与底栏均显式放行「会员购」，避免误杀买谷子入口与带 ad 字母的正常字段）
+    // 2) 首页 Tab 与底栏（顶栏与底栏均显式放行「会员购」，英文词加边界避免误伤 upload/add/ipad 等）
     if (/\/x\/resource\/show\/tab/.test(url)) {
       if (obj.data) {
         if (Array.isArray(obj.data.top)) {
@@ -68,9 +67,8 @@
         if (Array.isArray(obj.data.bottom)) {
           const nextBottom = obj.data.bottom.filter(function (it) {
             if (!it) return false;
-            if (isMallEntry(it)) return true; // 明确保留「会员购」
+            if (isMallEntry(it)) return true;
             const bag = [it.name, it.tab_id, it.uri].map(function (v) { return String(v || ''); }).join(' ').toLowerCase();
-            // 仅剔除明确的游戏/活动/广告推广项，英文词加边界避免误伤 upload/add/ipad/head 等
             if (/游戏|\bgame\b|活动|\bpromo\b|\bad\b/.test(bag)) return false;
             return true;
           });
@@ -94,7 +92,7 @@
             if (!sec || !Array.isArray(sec.items)) continue;
             const nextItems = sec.items.filter(function (it) {
               if (!it) return false;
-              if (isMallEntry(it)) return true; // 明确保留会员购与订单
+              if (isMallEntry(it)) return true;
               const title = String(it.title || '');
               return !/(游戏中心|免流量|个性装扮广告|高能加油站|青少年模式推荐|必火推广|创作推广)/.test(title);
             });
@@ -108,7 +106,22 @@
       return { obj: obj, changed: changed };
     }
 
-    // 4) 首页推荐流去广告
+    // 4) 账号信息 UI 防弹窗（对应原 bilibili.conf 的 myinfo 规则，配合 gRPC 试用流放行高画质点击）
+    if (/\/x\/v2\/account\/myinfo/.test(url)) {
+      if (obj.data && typeof obj.data === 'object') {
+        if (!obj.data.vip || typeof obj.data.vip !== 'object') obj.data.vip = {};
+        obj.data.vip.type = 2;
+        obj.data.vip.status = 1;
+        obj.data.vip.vip_pay_type = 1;
+        if (!obj.data.vip.due_date || obj.data.vip.due_date < 4070880000000) {
+          obj.data.vip.due_date = 4070880000000;
+        }
+        changed = true;
+      }
+      return { obj: obj, changed: changed };
+    }
+
+    // 5) 首页推荐流去广告
     if (/\/x\/v2\/feed\/index/.test(url)) {
       if (obj.data && Array.isArray(obj.data.items)) {
         const nextItems = obj.data.items.filter(function (it) { return !isAdFeedItem(it); });
@@ -120,7 +133,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 5) 去除强制全局活动皮肤（保留用户自己的装扮 user_equip）
+    // 6) 去除强制全局活动皮肤（保留用户自己的装扮 user_equip）
     if (/\/x\/resource\/show\/skin/.test(url)) {
       if (obj.data && obj.data.common_equip) {
         delete obj.data.common_equip;
@@ -129,7 +142,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 6) 热搜发现去广告项
+    // 7) 热搜发现去广告项
     if (/\/x\/v2\/search\/square/.test(url)) {
       if (Array.isArray(obj.data)) {
         const next = obj.data.filter(function (b) {
@@ -142,7 +155,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 7) 追番 / 影视页去广告模块
+    // 8) 追番 / 影视页去广告模块
     if (/\/pgc\/page\/(bangumi|cinema\/tab)/.test(url)) {
       const modules = (obj.result && obj.result.modules) || (obj.data && obj.data.modules);
       if (Array.isArray(modules)) {
@@ -161,7 +174,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 8) 直播间去推广挂件
+    // 9) 直播间去推广挂件
     if (/\/xlive\/app-room\/v1\/index\/getInfoByRoom/.test(url)) {
       if (obj.data) {
         for (const k of ['activity_banner_info', 'shopping_info']) {
@@ -171,7 +184,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 9) 动态流去广告
+    // 10) 动态流去广告
     if (/\/dynamic_svr\/v1\/dynamic_svr\/dynamic_(history|new)/.test(url)) {
       if (obj.data && Array.isArray(obj.data.cards)) {
         const nextCards = obj.data.cards.filter(function (c) {

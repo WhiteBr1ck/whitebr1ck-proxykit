@@ -1,11 +1,9 @@
 // ==UserScript==
 // @name         bili试用
-// @namespace    https://github.com/WhiteBr1ck/whitebr1ck-proxykit
-// @version      2.3.0
+// @namespace    https://greasyfork.org/users/bili-trial
+// @version      2.3.1
 // @description  B站网页端试用画质助手
 // @license      MIT
-// @updateURL    https://raw.githubusercontent.com/WhiteBr1ck/whitebr1ck-proxykit/main/userscripts/bili-trial.user.js
-// @downloadURL  https://raw.githubusercontent.com/WhiteBr1ck/whitebr1ck-proxykit/main/userscripts/bili-trial.user.js
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/list/*
 // @match        https://www.bilibili.com/bangumi/play/*
