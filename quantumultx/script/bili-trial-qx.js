@@ -675,7 +675,7 @@
       if (patched) {
         const meta = patched._meta || {};
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] v7 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' codec=' + (meta.codec || 0) + ' fnval=' + (meta.fnval || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
+          console.log('[bili-trial-qx] v8 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' codec=' + (meta.codec || 0) + ' fnval=' + (meta.fnval || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
         }
         const out = {
           headers: patchRequestHeaders($request.headers),
