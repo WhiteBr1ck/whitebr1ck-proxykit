@@ -81,18 +81,9 @@
       return { obj: obj, changed: changed };
     }
 
-    // 3) 我的页面（去推广横幅，保留会员购/订单/常用服务，并同步防弹窗 VIP 状态）
+    // 3) 我的页面（去推广横幅，保留会员购/订单/常用服务，不动 VIP 状态以免影响日常模式）
     if (/\/x\/v2\/account\/mine/.test(url)) {
       if (obj.data) {
-        obj.data.vip_type = 2;
-        if (!obj.data.vip || typeof obj.data.vip !== 'object') obj.data.vip = {};
-        obj.data.vip.type = 2;
-        obj.data.vip.status = 1;
-        obj.data.vip.vip_pay_type = 1;
-        if (!obj.data.vip.due_date || obj.data.vip.due_date < 4070880000000) {
-          obj.data.vip.due_date = 4070880000000;
-        }
-        changed = true;
         for (const k of ['vip_section', 'vip_section_v2', 'live_tip', 'answer']) {
           if (obj.data[k]) { delete obj.data[k]; changed = true; }
         }
@@ -115,22 +106,7 @@
       return { obj: obj, changed: changed };
     }
 
-    // 4) 账号信息 UI 防弹窗（对应原 bilibili.conf 的 myinfo 规则，配合 gRPC 试用流放行高画质点击）
-    if (/\/x\/v2\/account\/myinfo/.test(url)) {
-      if (obj.data && typeof obj.data === 'object') {
-        if (!obj.data.vip || typeof obj.data.vip !== 'object') obj.data.vip = {};
-        obj.data.vip.type = 2;
-        obj.data.vip.status = 1;
-        obj.data.vip.vip_pay_type = 1;
-        if (!obj.data.vip.due_date || obj.data.vip.due_date < 4070880000000) {
-          obj.data.vip.due_date = 4070880000000;
-        }
-        changed = true;
-      }
-      return { obj: obj, changed: changed };
-    }
-
-    // 5) 首页推荐流去广告
+    // 4) 首页推荐流去广告
     if (/\/x\/v2\/feed\/index/.test(url)) {
       if (obj.data && Array.isArray(obj.data.items)) {
         const nextItems = obj.data.items.filter(function (it) { return !isAdFeedItem(it); });
