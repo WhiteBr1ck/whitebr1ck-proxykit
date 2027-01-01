@@ -299,18 +299,16 @@
 
   function patchRequestHeaders(origHeaders) {
     const headers = Object.assign({}, origHeaders || {});
-    let foundNetworkKey = null;
-    let foundAcceptEncKey = null;
     for (const k of Object.keys(headers)) {
       const lk = k.toLowerCase();
-      if (lk === 'content-length') delete headers[k];
-      else if (lk === 'x-bili-network-bin') foundNetworkKey = k;
-      else if (lk === 'grpc-accept-encoding') foundAcceptEncKey = k;
+      // 删除旧 Content-Length，让圈 X 按新 bodyBytes 长度重算，避免 HTTP/2 帧长不匹配把整条 gRPC 长连接卡死
+      if (lk === 'content-length') {
+        delete headers[k];
+      } else if (lk === 'x-bili-network-bin') {
+        // Network.type=1 (WIFI) -> base64([0x08, 0x01]) = "CAEB"
+        headers[k] = 'CAEB';
+      }
     }
-    // Network.type=1 (WIFI) -> base64([0x08, 0x01]) = "CAEB"
-    headers[foundNetworkKey || 'x-bili-network-bin'] = 'CAEB';
-    // 尽量让服务端返回未压缩 gRPC 帧，便于响应侧清理试看角标
-    headers[foundAcceptEncKey || 'grpc-accept-encoding'] = 'identity';
     return headers;
   }
 
@@ -336,15 +334,25 @@
   }
 
   try {
-    // 仅在请求期返回纯 bodyBytes，不动 HTTP/2 headers，避免破坏圈 X gRPC trailers
+    // 对齐 Biliverse/Global 圈 X 写法：删掉旧 Content-Length 并同时返回 url / headers / bodyBytes（ArrayBuffer）
     if (typeof $request !== 'undefined' && $request && $request.bodyBytes && typeof $response === 'undefined') {
-      const patched = patchPlayViewUniteRequestBytes($request.bodyBytes);
+      const inBuf = $request.bodyBytes instanceof Uint8Array ? $request.bodyBytes : new Uint8Array($request.bodyBytes);
+      const inFlag = inBuf.length ? inBuf[0] : -1;
+      const patched = patchPlayViewUniteRequestBytes(inBuf);
       if (patched) {
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] injected isNeedTrial=1 (' + $request.bodyBytes.byteLength + ' -> ' + patched.length + ' bytes)');
+          console.log('[bili-trial-qx] ok flag=' + inFlag + ' bytes=' + inBuf.length + '->' + patched.length);
         }
-        $done({ bodyBytes: patched.buffer });
+        const out = {
+          headers: patchRequestHeaders($request.headers),
+          bodyBytes: patched.buffer.slice(patched.byteOffset, patched.byteOffset + patched.byteLength)
+        };
+        if ($request.url) out.url = $request.url;
+        $done(out);
         return;
+      }
+      if (typeof console !== 'undefined' && console.log) {
+        console.log('[bili-trial-qx] passthrough flag=' + inFlag + ' bytes=' + inBuf.length);
       }
       $done({});
       return;
@@ -353,14 +361,17 @@
     if (typeof $response !== 'undefined' && $response && $response.bodyBytes) {
       const patched = patchPlayViewUniteResponseBytes($response.bodyBytes);
       if (patched) {
-        $done({ bodyBytes: patched.buffer });
+        $done({
+          headers: patchResponseHeaders($response.headers),
+          bodyBytes: patched.buffer.slice(patched.byteOffset, patched.byteOffset + patched.byteLength)
+        });
         return;
       }
       $done({});
       return;
     }
   } catch (e) {
-    if (typeof console !== 'undefined' && console.log) console.log('[bili-trial-qx] skip:', String(e && e.message || e));
+    if (typeof console !== 'undefined' && console.log) console.log('[bili-trial-qx] err:', String(e && e.message || e));
   }
   if (typeof $done === 'function') $done({});
 })();
