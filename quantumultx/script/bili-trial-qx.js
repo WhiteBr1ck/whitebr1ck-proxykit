@@ -487,17 +487,138 @@
     return packGrpcFrames(nextFrames);
   }
 
+  /* ======================= 纯 JS Base64 编解码（iOS JSC 零依赖） ======================= */
+  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const B64_MAP = (function () {
+    const m = new Int16Array(128);
+    m.fill(-1);
+    for (let i = 0; i < B64_CHARS.length; i++) m[B64_CHARS.charCodeAt(i)] = i;
+    return m;
+  })();
+
+  function base64Decode(str) {
+    const s = String(str || '').replace(/[^A-Za-z0-9+/=]/g, '');
+    const out = [];
+    for (let i = 0; i < s.length; i += 4) {
+      const c0 = B64_MAP[s.charCodeAt(i)];
+      const c1 = B64_MAP[s.charCodeAt(i + 1)];
+      const c2 = s[i + 2] === '=' ? -1 : B64_MAP[s.charCodeAt(i + 2)];
+      const c3 = s[i + 3] === '=' ? -1 : B64_MAP[s.charCodeAt(i + 3)];
+      if (c0 < 0 || c1 < 0) break;
+      out.push((c0 << 2) | (c1 >>> 4));
+      if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >>> 2));
+      if (c3 >= 0) out.push(((c2 & 3) << 6) | c3);
+    }
+    return Uint8Array.from(out);
+  }
+
+  function base64Encode(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      const triple = (a << 16) | (b << 8) | c;
+      out += B64_CHARS[(triple >>> 18) & 63];
+      out += B64_CHARS[(triple >>> 12) & 63];
+      out += i + 1 < bytes.length ? B64_CHARS[(triple >>> 6) & 63] : '=';
+      out += i + 2 < bytes.length ? B64_CHARS[triple & 63] : '=';
+    }
+    return out;
+  }
+
+  function asciiBytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function encodeFieldString(fieldNum, str) {
+    return encodeFieldBytes(fieldNum, asciiBytes(String(str)));
+  }
+
+  /**
+   * 改写 x-bili-metadata-bin：原样保留用户的 accessKey(1) 与 buvid(6)，
+   * 仅将 mobiApp(2) / build(4) / channel(5) / platform(7) 设为服务端放行 isNeedTrial 的 android 7.76.0。
+   */
+  function patchMetadataBin(b64) {
+    try {
+      const raw = base64Decode(b64);
+      if (!raw.length) return null;
+      const fields = parseRawFields(raw);
+      let accessKeyRaw = null;
+      let buvidRaw = null;
+      for (let i = 0; i < fields.length; i++) {
+        if (fields[i].fn === 1 && fields[i].wire === 2) accessKeyRaw = fields[i].value;
+        else if (fields[i].fn === 6 && fields[i].wire === 2) buvidRaw = fields[i].value;
+      }
+      const parts = [];
+      if (accessKeyRaw && accessKeyRaw.length) parts.push(encodeFieldBytes(1, accessKeyRaw));
+      parts.push(
+        encodeFieldString(2, 'android'),
+        encodeFieldString(3, ''),
+        encodeFieldVarint(4, 7760700),
+        encodeFieldString(5, 'master')
+      );
+      if (buvidRaw && buvidRaw.length) parts.push(encodeFieldBytes(6, buvidRaw));
+      parts.push(encodeFieldString(7, 'android'));
+      return base64Encode(concatBytes(parts));
+    } catch (e) { return null; }
+  }
+
+  /**
+   * 改写 x-bili-device-bin：原样保留 buvid(3)，其余客户端字段对齐 android 7.76.0。
+   */
+  function patchDeviceBin(b64) {
+    try {
+      const raw = base64Decode(b64);
+      if (!raw.length) return null;
+      const fields = parseRawFields(raw);
+      let buvidRaw = null;
+      for (let i = 0; i < fields.length; i++) {
+        if (fields[i].fn === 3 && fields[i].wire === 2) buvidRaw = fields[i].value;
+      }
+      const parts = [
+        encodeFieldVarint(1, 1),
+        encodeFieldVarint(2, 7760700)
+      ];
+      if (buvidRaw && buvidRaw.length) parts.push(encodeFieldBytes(3, buvidRaw));
+      parts.push(
+        encodeFieldString(4, 'android'),
+        encodeFieldString(5, 'android'),
+        encodeFieldString(6, ''),
+        encodeFieldString(7, 'master'),
+        encodeFieldString(8, 'Xiaomi'),
+        encodeFieldString(9, '23013RK75C'),
+        encodeFieldString(10, '14'),
+        encodeFieldString(13, '7.76.0')
+      );
+      return base64Encode(concatBytes(parts));
+    } catch (e) { return null; }
+  }
+
   function patchRequestHeaders(origHeaders) {
     const headers = Object.assign({}, origHeaders || {});
+    let netKey = null;
     for (const k of Object.keys(headers)) {
       const lk = k.toLowerCase();
       // 删除旧 Content-Length 与 grpc-encoding（我们已将请求体解为未压缩 flag=0 帧）
       if (lk === 'content-length' || lk === 'grpc-encoding') {
         delete headers[k];
       } else if (lk === 'x-bili-network-bin') {
+        netKey = k;
         headers[k] = 'CAEB';
+      } else if (lk === 'x-bili-metadata-bin') {
+        const nextMeta = patchMetadataBin(headers[k]);
+        if (nextMeta) headers[k] = nextMeta;
+      } else if (lk === 'x-bili-device-bin') {
+        const nextDev = patchDeviceBin(headers[k]);
+        if (nextDev) headers[k] = nextDev;
+      } else if (lk === 'user-agent') {
+        headers[k] = 'grpc-java-cronet/1.62.2';
       }
     }
+    if (!netKey) headers['x-bili-network-bin'] = 'CAEB';
     return headers;
   }
 
@@ -513,6 +634,10 @@
   if (typeof module === 'object' && module.exports) {
     module.exports = {
       gunzip: gunzip,
+      base64Encode: base64Encode,
+      base64Decode: base64Decode,
+      patchMetadataBin: patchMetadataBin,
+      patchDeviceBin: patchDeviceBin,
       readGrpcFrames: readGrpcFrames,
       packGrpcFrames: packGrpcFrames,
       patchPlayViewUniteRequestBytes: patchPlayViewUniteRequestBytes,
@@ -531,7 +656,7 @@
       if (patched) {
         const meta = patched._meta || {};
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
+          console.log('[bili-trial-qx] v6 ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
         }
         const out = {
           headers: patchRequestHeaders($request.headers),
