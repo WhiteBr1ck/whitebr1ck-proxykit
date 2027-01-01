@@ -1,13 +1,232 @@
 /*
- * Quantumult X · B 站 App gRPC 试用画质解锁（PlayViewUnite）
- * - 请求期（script-request-body）：向 PlayViewUniteReq.vod (field 1) 注入 isNeedTrial=1 (field 11) 与 fourk=1 (field 8)，
- *   不改写用户所选 qn，完整保留所有未知 protobuf 字段；请求头将网络状态设为 WIFI（x-bili-network-bin）并偏好未压缩响应。
- * - 响应期（script-response-body）：若为未压缩 gRPC 帧（flag=0），仅对实际带有 dashVideo 的轨道清除
- *   StreamInfo.limit / needVip / superscript，并在存在高画质试用流时移除 qnTrialInfo 试看弹窗字段；
- *   遇到压缩帧或异常结构原样放行，绝不破坏播放。
+ * Quantumult X · B 站 App gRPC 试用画质解锁（PlayViewUnite，支持 flag=0 未压缩 & flag=1 gzip 压缩请求帧）
+ * - 自动解压 iOS B 站发出的 gzip 压缩 gRPC 请求体（flag=1），在 PlayViewUniteReq.vod (field 1) 中
+ *   注入 isNeedTrial=1 (field 11) 与 fourk=1 (field 8)，完整保留所有未知字段与用户原选 qn；
+ * - 输出为标准未压缩 gRPC 帧（flag=0），同步删除旧 Content-Length 与 grpc-encoding，避免 HTTP/2 帧长冲突。
  */
 (function () {
   'use strict';
+
+  /* ======================= 极简纯 JS Gunzip (RFC 1952 + RFC 1951 Inflate) ======================= */
+  function buildHuffman(lengths, count) {
+    const blCount = new Int32Array(16);
+    let maxBits = 0;
+    for (let i = 0; i < count; i++) {
+      const len = lengths[i];
+      if (len > 0) {
+        blCount[len]++;
+        if (len > maxBits) maxBits = len;
+      }
+    }
+    if (maxBits === 0) return { maxBits: 0, table: new Int32Array(0) };
+    const nextCode = new Int32Array(16);
+    let code = 0;
+    for (let bits = 1; bits <= maxBits; bits++) {
+      code = (code + blCount[bits - 1]) << 1;
+      nextCode[bits] = code;
+    }
+    const size = 1 << maxBits;
+    const table = new Int32Array(size);
+    table.fill(-1);
+    for (let sym = 0; sym < count; sym++) {
+      const len = lengths[sym];
+      if (len === 0) continue;
+      const c = nextCode[len]++;
+      // 反转 bit 顺序以便低位优先直接查表
+      let rev = 0;
+      for (let b = 0; b < len; b++) rev = (rev << 1) | ((c >>> b) & 1);
+      const step = 1 << len;
+      const entry = (len << 16) | sym;
+      for (let idx = rev; idx < size; idx += step) table[idx] = entry;
+    }
+    return { maxBits: maxBits, mask: size - 1, table: table };
+  }
+
+  const FIXED_LIT_LEN = (function () {
+    const l = new Uint8Array(288);
+    for (let i = 0; i <= 143; i++) l[i] = 8;
+    for (let i = 144; i <= 255; i++) l[i] = 9;
+    for (let i = 256; i <= 279; i++) l[i] = 7;
+    for (let i = 280; i <= 287; i++) l[i] = 8;
+    return buildHuffman(l, 288);
+  })();
+
+  const FIXED_DIST = (function () {
+    const l = new Uint8Array(32);
+    l.fill(5);
+    return buildHuffman(l, 32);
+  })();
+
+  const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  const DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  const DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  const CL_ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+
+  function inflateRaw(src, startOffset, endOffset) {
+    let pos = startOffset;
+    let bitBuf = 0;
+    let bitCnt = 0;
+
+    function needBits(n) {
+      while (bitCnt < n) {
+        if (pos >= endOffset) throw new Error('inflate eof');
+        bitBuf |= src[pos++] << bitCnt;
+        bitCnt += 8;
+      }
+    }
+    function readBits(n) {
+      if (n === 0) return 0;
+      needBits(n);
+      const v = bitBuf & ((1 << n) - 1);
+      bitBuf >>>= n;
+      bitCnt -= n;
+      return v;
+    }
+    function readSym(huff) {
+      needBits(huff.maxBits);
+      const entry = huff.table[bitBuf & huff.mask];
+      if (entry < 0) throw new Error('invalid huffman code');
+      const len = entry >>> 16;
+      bitBuf >>>= len;
+      bitCnt -= len;
+      return entry & 0xffff;
+    }
+    function readSymSafe(huff) {
+      while (bitCnt < huff.maxBits && pos < endOffset) {
+        bitBuf |= src[pos++] << bitCnt;
+        bitCnt += 8;
+      }
+      const entry = huff.table[bitBuf & huff.mask];
+      if (entry < 0) throw new Error('invalid huffman code');
+      const len = entry >>> 16;
+      if (len > bitCnt) throw new Error('inflate eof');
+      bitBuf >>>= len;
+      bitCnt -= len;
+      return entry & 0xffff;
+    }
+
+    let out = new Uint8Array(Math.max(256, (endOffset - startOffset) * 3));
+    let outLen = 0;
+    function ensureCap(extra) {
+      if (outLen + extra <= out.length) return;
+      let next = out.length * 2;
+      while (next < outLen + extra) next *= 2;
+      const grown = new Uint8Array(next);
+      grown.set(out.subarray(0, outLen));
+      out = grown;
+    }
+
+    let bfinal = 0;
+    while (!bfinal) {
+      bfinal = readBits(1);
+      const btype = readBits(2);
+      if (btype === 0) {
+        // 未压缩块：对齐到字节边界
+        const drop = bitCnt & 7;
+        bitBuf >>>= drop;
+        bitCnt -= drop;
+        // 若 bitBuf 中还有已预读的完整字节，回退 pos
+        const unreadBytes = bitCnt >>> 3;
+        pos -= unreadBytes;
+        bitBuf = 0;
+        bitCnt = 0;
+        if (pos + 4 > endOffset) throw new Error('stored block header eof');
+        const len = src[pos] | (src[pos + 1] << 8);
+        const nlen = src[pos + 2] | (src[pos + 3] << 8);
+        pos += 4;
+        if ((len ^ 0xffff) !== nlen) throw new Error('stored block len mismatch');
+        if (pos + len > endOffset) throw new Error('stored block eof');
+        ensureCap(len);
+        out.set(src.subarray(pos, pos + len), outLen);
+        outLen += len;
+        pos += len;
+      } else if (btype === 1 || btype === 2) {
+        let litHuff = FIXED_LIT_LEN;
+        let distHuff = FIXED_DIST;
+        if (btype === 2) {
+          const hlit = readBits(5) + 257;
+          const hdist = readBits(5) + 1;
+          const hclen = readBits(4) + 4;
+          const clLens = new Uint8Array(19);
+          for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
+          const clHuff = buildHuffman(clLens, 19);
+          const totalLens = hlit + hdist;
+          const lens = new Uint8Array(totalLens);
+          let idx = 0;
+          while (idx < totalLens) {
+            const sym = readSymSafe(clHuff);
+            if (sym < 16) {
+              lens[idx++] = sym;
+            } else if (sym === 16) {
+              if (idx === 0) throw new Error('bad repeat 16');
+              const rep = readBits(2) + 3;
+              const prev = lens[idx - 1];
+              for (let r = 0; r < rep; r++) lens[idx++] = prev;
+            } else if (sym === 17) {
+              const rep = readBits(3) + 3;
+              for (let r = 0; r < rep; r++) lens[idx++] = 0;
+            } else if (sym === 18) {
+              const rep = readBits(7) + 11;
+              for (let r = 0; r < rep; r++) lens[idx++] = 0;
+            } else {
+              throw new Error('bad cl sym ' + sym);
+            }
+          }
+          litHuff = buildHuffman(lens.subarray(0, hlit), hlit);
+          distHuff = buildHuffman(lens.subarray(hlit, totalLens), hdist);
+        }
+        while (true) {
+          const sym = readSymSafe(litHuff);
+          if (sym < 256) {
+            ensureCap(1);
+            out[outLen++] = sym;
+          } else if (sym === 256) {
+            break;
+          } else {
+            const li = sym - 257;
+            if (li < 0 || li >= LEN_BASE.length) throw new Error('bad len sym ' + sym);
+            const length = LEN_BASE[li] + readBits(LEN_EXTRA[li]);
+            const di = readSymSafe(distHuff);
+            if (di < 0 || di >= DIST_BASE.length) throw new Error('bad dist sym ' + di);
+            const dist = DIST_BASE[di] + readBits(DIST_EXTRA[di]);
+            if (dist > outLen) throw new Error('dist out of range');
+            ensureCap(length);
+            for (let k = 0; k < length; k++) {
+              out[outLen] = out[outLen - dist];
+              outLen++;
+            }
+          }
+        }
+      } else {
+        throw new Error('invalid deflate btype ' + btype);
+      }
+    }
+    return out.subarray(0, outLen);
+  }
+
+  function gunzip(buf) {
+    if (!buf || buf.length < 18) throw new Error('gzip too short');
+    if (buf[0] !== 0x1f || buf[1] !== 0x8b || buf[2] !== 0x08) throw new Error('not gzip');
+    const flg = buf[3];
+    let pos = 10;
+    if (flg & 0x04) { // FEXTRA
+      if (pos + 2 > buf.length) throw new Error('gzip fextra eof');
+      const xlen = buf[pos] | (buf[pos + 1] << 8);
+      pos += 2 + xlen;
+    }
+    if (flg & 0x08) { // FNAME
+      while (pos < buf.length && buf[pos] !== 0) pos++;
+      pos++;
+    }
+    if (flg & 0x10) { // FCOMMENT
+      while (pos < buf.length && buf[pos] !== 0) pos++;
+      pos++;
+    }
+    if (flg & 0x02) pos += 2; // FHCRC
+    if (pos >= buf.length - 8) throw new Error('gzip header overflow');
+    return inflateRaw(buf, pos, buf.length - 8);
+  }
 
   /* ======================= 极简 Protobuf Wire 编解码 ======================= */
   function readVarint(buf, pos) {
@@ -56,9 +275,6 @@
     return concatBytes([encodeVarint((fieldNum << 3) | 2), encodeVarint(payload.length), payload]);
   }
 
-  /**
-   * 拆解单层 protobuf 为保真字段列表：每个元素保留原始字节 raw，避免未知字段丢失。
-   */
   function parseRawFields(buf) {
     const fields = [];
     let pos = 0;
@@ -131,15 +347,17 @@
     return concatBytes(parts);
   }
 
-  /* ======================= PlayViewUnite 请求改写 ======================= */
+  /* ======================= PlayViewUnite 请求改写（支持 flag=0 与 flag=1 gzip） ======================= */
   function patchVideoVod(vodBytes) {
     const fields = parseRawFields(vodBytes);
     const out = [];
     let sawFourk = false;
     let sawTrial = false;
+    let qn = 0;
 
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
+      if (f.fn === 3 && f.wire === 0) qn = Number(f.value);
       if (f.fn === 8 && f.wire === 0) {
         sawFourk = true;
         out.push(encodeFieldVarint(8, 1));
@@ -152,23 +370,32 @@
     }
     if (!sawFourk) out.push(encodeFieldVarint(8, 1));
     if (!sawTrial) out.push(encodeFieldVarint(11, 1));
-    return concatBytes(out);
+    return { bytes: concatBytes(out), qn: qn };
   }
 
   function patchPlayViewUniteRequestBytes(bodyBytes) {
     const buf = bodyBytes instanceof Uint8Array ? bodyBytes : new Uint8Array(bodyBytes);
     const frames = readGrpcFrames(buf);
     if (!frames || !frames.length) return null;
-    if (frames[0].flag !== 0) return null; // 压缩请求帧不强行改动
 
-    const topFields = parseRawFields(frames[0].data);
+    let msgBytes = frames[0].data;
+    const origFlag = frames[0].flag;
+    if (origFlag === 1) {
+      msgBytes = gunzip(msgBytes);
+    } else if (origFlag !== 0) {
+      return null;
+    }
+
+    const topFields = parseRawFields(msgBytes);
     let patchedVod = false;
+    let reqQn = 0;
     const nextTop = [];
     for (let i = 0; i < topFields.length; i++) {
       const f = topFields[i];
       if (f.fn === 1 && f.wire === 2 && !patchedVod) {
-        const newVod = patchVideoVod(f.value);
-        nextTop.push(encodeFieldBytes(1, newVod));
+        const res = patchVideoVod(f.value);
+        reqQn = res.qn;
+        nextTop.push(encodeFieldBytes(1, res.bytes));
         patchedVod = true;
       } else {
         nextTop.push(f.raw);
@@ -177,11 +404,14 @@
     if (!patchedVod) return null;
 
     const nextFrames = frames.slice();
+    // 统一按未压缩 flag=0 发给服务端（gRPC 标准允许，且无须重压缩）
     nextFrames[0] = { flag: 0, data: concatBytes(nextTop) };
-    return packGrpcFrames(nextFrames);
+    const packed = packGrpcFrames(nextFrames);
+    packed._meta = { origFlag: origFlag, qn: reqQn, rawLen: msgBytes.length };
+    return packed;
   }
 
-  /* ======================= PlayViewUnite 响应清洗 ======================= */
+  /* ======================= PlayViewUnite 响应清洗（保留单测兼容） ======================= */
   function patchStreamInfo(siBytes) {
     const fields = parseRawFields(siBytes);
     const out = [];
@@ -190,15 +420,8 @@
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
       if (f.fn === 1 && f.wire === 0) quality = Number(f.value);
-      // 清除前端锁定：limit(5)=0, needVip(6)=0, superscript(13)移除
-      if ((f.fn === 5 || f.fn === 6) && f.wire === 0 && f.value !== 0n) {
-        changed = true;
-        continue;
-      }
-      if (f.fn === 13 && f.wire === 2 && f.value.length > 0) {
-        changed = true;
-        continue;
-      }
+      if ((f.fn === 5 || f.fn === 6) && f.wire === 0 && f.value !== 0n) { changed = true; continue; }
+      if (f.fn === 13 && f.wire === 2 && f.value.length > 0) { changed = true; continue; }
       out.push(f.raw);
     }
     return { bytes: changed ? concatBytes(out) : siBytes, quality: quality, changed: changed };
@@ -209,17 +432,13 @@
     const out = [];
     let changed = false;
     let hasHighTrialStream = false;
-
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
       if (f.fn === 5 && f.wire === 2) {
         const sFields = parseRawFields(f.value);
         let hasDashVideo = false;
         for (let j = 0; j < sFields.length; j++) {
-          if (sFields[j].fn === 2 && sFields[j].wire === 2 && sFields[j].value.length > 0) {
-            hasDashVideo = true;
-            break;
-          }
+          if (sFields[j].fn === 2 && sFields[j].wire === 2 && sFields[j].value.length > 0) { hasDashVideo = true; break; }
         }
         if (hasDashVideo) {
           const nextStream = [];
@@ -229,28 +448,14 @@
             if (sf.fn === 1 && sf.wire === 2) {
               const res = patchStreamInfo(sf.value);
               if (res.quality > 80) hasHighTrialStream = true;
-              if (res.changed) {
-                streamChanged = true;
-                nextStream.push(encodeFieldBytes(1, res.bytes));
-              } else {
-                nextStream.push(sf.raw);
-              }
-            } else {
-              nextStream.push(sf.raw);
-            }
+              if (res.changed) { streamChanged = true; nextStream.push(encodeFieldBytes(1, res.bytes)); }
+              else nextStream.push(sf.raw);
+            } else nextStream.push(sf.raw);
           }
-          if (streamChanged) {
-            changed = true;
-            out.push(encodeFieldBytes(5, concatBytes(nextStream)));
-          } else {
-            out.push(f.raw);
-          }
-        } else {
-          out.push(f.raw);
-        }
-      } else {
-        out.push(f.raw);
-      }
+          if (streamChanged) { changed = true; out.push(encodeFieldBytes(5, concatBytes(nextStream))); }
+          else out.push(f.raw);
+        } else out.push(f.raw);
+      } else out.push(f.raw);
     }
     return { bytes: changed ? concatBytes(out) : vodBytes, changed: changed, hasHighTrialStream: hasHighTrialStream };
   }
@@ -258,39 +463,24 @@
   function patchPlayViewUniteResponseBytes(bodyBytes) {
     const buf = bodyBytes instanceof Uint8Array ? bodyBytes : new Uint8Array(bodyBytes);
     const frames = readGrpcFrames(buf);
-    if (!frames || !frames.length) return null;
-    if (frames[0].flag !== 0) return null; // gzip 响应帧原样放行
-
+    if (!frames || !frames.length || frames[0].flag !== 0) return null;
     const topFields = parseRawFields(frames[0].data);
-    let vodChanged = false;
-    let hasHighTrialStream = false;
-    let nextVodBytes = null;
-
+    let vodChanged = false, hasHighTrialStream = false, nextVodBytes = null;
     for (let i = 0; i < topFields.length; i++) {
-      const f = topFields[i];
-      if (f.fn === 1 && f.wire === 2) {
-        const res = patchVodInfo(f.value);
-        vodChanged = res.changed;
-        hasHighTrialStream = res.hasHighTrialStream;
-        nextVodBytes = res.bytes;
+      if (topFields[i].fn === 1 && topFields[i].wire === 2) {
+        const res = patchVodInfo(topFields[i].value);
+        vodChanged = res.changed; hasHighTrialStream = res.hasHighTrialStream; nextVodBytes = res.bytes;
         break;
       }
     }
-
     let droppedTrialBanner = false;
     const nextTop = [];
     for (let i = 0; i < topFields.length; i++) {
       const f = topFields[i];
-      if (f.fn === 1 && f.wire === 2 && vodChanged && nextVodBytes) {
-        nextTop.push(encodeFieldBytes(1, nextVodBytes));
-      } else if (f.fn === 7 && f.wire === 2 && hasHighTrialStream) {
-        // 仅当确实拿到高画质流时移除 qnTrialInfo 试看弹窗提示
-        droppedTrialBanner = true;
-      } else {
-        nextTop.push(f.raw);
-      }
+      if (f.fn === 1 && f.wire === 2 && vodChanged && nextVodBytes) nextTop.push(encodeFieldBytes(1, nextVodBytes));
+      else if (f.fn === 7 && f.wire === 2 && hasHighTrialStream) droppedTrialBanner = true;
+      else nextTop.push(f.raw);
     }
-
     if (!vodChanged && !droppedTrialBanner) return null;
     const nextFrames = frames.slice();
     nextFrames[0] = { flag: 0, data: concatBytes(nextTop) };
@@ -301,11 +491,10 @@
     const headers = Object.assign({}, origHeaders || {});
     for (const k of Object.keys(headers)) {
       const lk = k.toLowerCase();
-      // 删除旧 Content-Length，让圈 X 按新 bodyBytes 长度重算，避免 HTTP/2 帧长不匹配把整条 gRPC 长连接卡死
-      if (lk === 'content-length') {
+      // 删除旧 Content-Length 与 grpc-encoding（我们已将请求体解为未压缩 flag=0 帧）
+      if (lk === 'content-length' || lk === 'grpc-encoding') {
         delete headers[k];
       } else if (lk === 'x-bili-network-bin') {
-        // Network.type=1 (WIFI) -> base64([0x08, 0x01]) = "CAEB"
         headers[k] = 'CAEB';
       }
     }
@@ -323,6 +512,7 @@
   /* ======================= Node 测试导出 / QX 运行入口 ======================= */
   if (typeof module === 'object' && module.exports) {
     module.exports = {
+      gunzip: gunzip,
       readGrpcFrames: readGrpcFrames,
       packGrpcFrames: packGrpcFrames,
       patchPlayViewUniteRequestBytes: patchPlayViewUniteRequestBytes,
@@ -334,14 +524,14 @@
   }
 
   try {
-    // 对齐 Biliverse/Global 圈 X 写法：删掉旧 Content-Length 并同时返回 url / headers / bodyBytes（ArrayBuffer）
     if (typeof $request !== 'undefined' && $request && $request.bodyBytes && typeof $response === 'undefined') {
       const inBuf = $request.bodyBytes instanceof Uint8Array ? $request.bodyBytes : new Uint8Array($request.bodyBytes);
       const inFlag = inBuf.length ? inBuf[0] : -1;
       const patched = patchPlayViewUniteRequestBytes(inBuf);
       if (patched) {
+        const meta = patched._meta || {};
         if (typeof console !== 'undefined' && console.log) {
-          console.log('[bili-trial-qx] ok flag=' + inFlag + ' bytes=' + inBuf.length + '->' + patched.length);
+          console.log('[bili-trial-qx] ok flag=' + inFlag + '->0 qn=' + (meta.qn || 0) + ' bytes=' + inBuf.length + '->' + patched.length);
         }
         const out = {
           headers: patchRequestHeaders($request.headers),
